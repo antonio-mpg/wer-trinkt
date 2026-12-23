@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: wer-trinkt
+    runtime: node
+    plan: free
+    region: frankfurt
+    buildCommand: npm install
+    startCommand: npm start
+    numInstances: 1
