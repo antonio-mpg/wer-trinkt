@@ -1,12 +1,13 @@
 // Spielregeln und Ablauf. Läuft auf dem Server und genauso in der Demo.
 ((root, node) => {
 const CR = node ? require('crypto').webcrypto : root.crypto;
-const { STANDARD, SPICY, GUESSES } = node ? require('./fragen.js') : root.FRAGEN;
+const { FAMILY, AB18, GUESSES, GUESSES18 } = node ? require('./fragen.js') : root.FRAGEN;
 const AWAY = 10000;        // so lange darf jemand weg sein, bevor er als abwesend gilt und der Host wechselt
 const SILENT = 15000;      // so lange ohne Lebenszeichen heißt: Handy schläft
 const COUNTDOWN = 3600;
 const MAX_VOTE_SIPS = 5;   // mehr Schlücke gibt es für Stimmen nie, auch bei 9 Leuten
 const MAX_PLAYERS = 20, MAX_ROOMS = 1000;
+const ALLE = GUESSES.concat(GUESSES18), SPIELE = ['ex', 'klassisch'];   // ex: selbst trinken und zuerst leer sein, klassisch: Schlücke verteilen
 const rooms = new Map();
 
 const rnd = n => { const a = new Uint32Array(1); CR.getRandomValues(a); return a[0] % n; };
@@ -20,17 +21,17 @@ function newCode() {
 }
 function newRoom() {
   const r = { code: newCode(), players: [], host: null, phase: 'lobby', paused: false, round: 0,
-    set: { mood: 'standard', mix: 'mix', time: 30 }, used: { standard: [], spicy: [], guess: [] }, q: null, ends: 0, left: 0, res: null, winner: null, colors: 0, touched: Date.now() };
+    set: { spiel: 'ex', mood: 'standard', mix: 'mix', time: 30 }, used: { standard: [], spicy: [], guess: [] }, q: null, ends: 0, left: 0, res: null, winner: null, colors: 0, touched: Date.now() };
   rooms.set(r.code, r); return r;
 }
 function cleanDrink(d) {
   const id = d && /^[a-z0-9]{1,16}$/.test(d.id) ? d.id : 'anders';
-  return { id, name: id === 'anders' && d ? cleanName(d.name) : '' };
+  return { id, name: id === 'anders' && d ? cleanName(d.name) : '', deko: d && ['halm', 'rand', 'schirm', 'schleife', 'kirsche'].includes(d.deko) ? d.deko : '' };
 }
-function addPlayer(r, name, drink) {
+function addPlayer(r, name, drink, kennt) {
   let n = name, i = 2;
   while (r.players.some(p => p.name.toLowerCase() === n.toLowerCase())) n = name + ' ' + i++;
-  const p = { id: key().slice(0, 8), token: key(), name: n, drink: cleanDrink(drink), color: r.colors++ % 12, sips: 0, extra: 0, got: 0, dry: 0, conns: new Set(), seen: Date.now(), off: Date.now(), away: false };
+  const p = { id: key().slice(0, 8), token: key(), name: n, drink: cleanDrink(drink), kennt: merke(kennt), color: r.colors++ % 12, sips: 0, extra: 0, got: 0, dry: 0, conns: new Set(), seen: Date.now(), off: Date.now(), away: false };
   r.players.push(p); if (!r.host) r.host = p.id; return p;
 }
 function cleanName(s) { return String(s || '').replace(/[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e]/g, '').replace(/\s+/g, ' ').trim().slice(0, 14); }
@@ -52,10 +53,17 @@ function push(r) {
 }
 
 /* ---------- Spielablauf ---------- */
-function pickIndex(r, kind, n) {
-  let u = r.used[kind]; if (u.length >= n) u = r.used[kind] = u.slice(-1);
-  const free = []; for (let i = 0; i < n; i++) if (!u.includes(i)) free.push(i);
-  const i = free[rnd(free.length)]; u.push(i); return i;
+// Kurze Kennung einer Frage. Die Handys merken sich damit, was sie schon gespielt haben (gleiche Funktion in app.js).
+const kenn = t => { let h = 5381; for (let i = 0; i < t.length; i++) h = (h * 33 ^ t.charCodeAt(i)) >>> 0; return h.toString(36); };
+function merke(list) { const l = (Array.isArray(list) ? list : []).filter(x => typeof x === 'string' && /^[a-z0-9]{1,8}$/.test(x)).slice(-600); return new Map(l.map((x, i) => [x, (i + 1) / l.length])); }
+// Nimmt zuerst Fragen, die niemand in der Runde kennt. Kennen alle alles, kommen die, die am längsten her sind.
+function pickIndex(r, kind, list, text, lieber) {
+  let u = r.used[kind]; if (u.length >= list.length) u = r.used[kind] = u.slice(-1);
+  const da = present(r), frei = [];
+  for (let i = 0; i < list.length; i++) if (!u.includes(i)) { const k = kenn(text(list[i])); frei.push({ i, w: da.reduce((s, p) => s + (p.kennt.has(k) ? 1 + p.kennt.get(k) : 0), 0) }); }
+  frei.sort((a, b) => a.w - b.w);
+  const neu = frei.filter(x => !x.w), gut = lieber ? neu.filter(x => lieber(x.i)) : [], topf = gut.length ? gut : neu.length ? neu : frei.slice(0, Math.max(5, Math.ceil(frei.length / 8))), w = topf[rnd(topf.length)];
+  u.push(w.i); const k = kenn(text(list[w.i])); for (const p of da) p.kennt.set(k, 1); return w.i;
 }
 function ask(r, again) {
   const parts = present(r).map(p => p.id);
@@ -63,8 +71,9 @@ function ask(r, again) {
   if (!again) r.round++;
   let kind = r.set.mix === 'mix' ? (r.round % 3 === 0 ? 'vote' : 'guess') : r.set.mix;
   if (parts.length < 3) kind = 'guess';
-  if (kind === 'vote') { const list = r.set.mood === 'spicy' ? SPICY : STANDARD; r.q = { kind, text: list[pickIndex(r, r.set.mood, list.length)], parts, ans: {} }; }
-  else { const [text, answer, unit, pic, hint] = GUESSES[pickIndex(r, kind, GUESSES.length)]; r.q = { kind, text, answer, unit, pic, hint, parts, ans: {} }; }
+  if (kind === 'vote') { const list = r.set.mood === 'spicy' ? AB18 : FAMILY; r.q = { kind, text: list[pickIndex(r, r.set.mood, list, x => x)], parts, ans: {} }; }
+  // In 18+ kommen beide Sorten, aber zwei von drei Schätzfragen sind wirklich 18+.
+  else { const heiss = rnd(3) < 2, lieber = i => (i >= GUESSES.length) === heiss, list = r.set.mood === 'spicy' ? ALLE : GUESSES, [text, answer, unit, pic, hint] = list[pickIndex(r, kind, list, x => x[0], lieber)]; r.q = { kind, text, answer, unit, pic, hint, parts, ans: {} }; }
   r.res = null; r.winner = null; r.phase = 'ask'; r.paused = false; r.ends = Date.now() + r.set.time * 1000;
 }
 const scale = n => n >= 5 ? [3, 2, 1] : n >= 3 ? [3, 1] : [2];
@@ -72,7 +81,7 @@ function resolve(r) {
   const q = r.q, who = q.parts.map(id => find(r, id)).filter(Boolean), pay = scale(who.length), give = {};
   const add = (id, n, why) => { const g = give[id] = give[id] || { id, n: 0, why: [] }; g.n += n; g.why.push(why); };
   who.forEach(p => { give[p.id] = { id: p.id, n: 0, why: [] }; });
-  const res = { kind: q.kind, giftBy: [], gifts: {} };
+  const res = { kind: q.kind, spiel: r.set.spiel, giftBy: [], gifts: {} }, teilen = res.spiel === 'klassisch';
   // Bei Gleichstand teilen sich alle den Platz, der nächste Platz fällt dafür weg (1, 1, 3).
   const place = (list, better) => list.forEach(a => { const k = list.filter(b => better(b, a)).length; if (pay[k]) add(a.id, pay[k], 'Platz ' + (k + 1)); });
   if (q.kind === 'vote') {
@@ -87,10 +96,11 @@ function resolve(r) {
   } else {
     const d = v => Math.abs(v - q.answer), rows = who.filter(p => p.id in q.ans).map(p => ({ id: p.id, v: q.ans[p.id], d: +d(q.ans[p.id]).toFixed(4) }));
     place(rows, (b, a) => b.d < a.d);
-    res.giftBy = rows.filter(x => x.d === 0).map(x => x.id); res.giftWhy = 'Punktlandung';
     Object.assign(res, { rows: rows.sort((a, b) => a.d - b.d), answer: q.answer, unit: q.unit });
   }
-  for (const p of who) {
+  // Klassisch: Wer Schlücke verdient hat, verteilt sie an andere, statt selbst zu trinken.
+  if (teilen) { res.teilen = {}; for (const p of who) if (give[p.id].n) res.teilen[p.id] = { n: give[p.id].n, an: null }; }
+  else for (const p of who) {
     const g = give[p.id];
     if (!g.n && p.dry >= 2 && !p.away) add(p.id, 2, 'Durst-Regel');
     p.sips += g.n; p.dry = g.n ? 0 : p.dry + 1;
@@ -103,6 +113,7 @@ function drop(r, p) {
   for (const c of p.conns) { write(c, { gone: true }); c.end(); }
   r.players = r.players.filter(x => x !== p);
   if (r.q) { r.q.parts = r.q.parts.filter(i => i !== p.id); delete r.q.ans[p.id]; if (r.phase !== 'reveal') for (const i in r.q.ans) if (r.q.ans[i] === p.id) delete r.q.ans[i]; }
+  if (r.res && r.res.teilen && r.res.teilen[p.id] && !r.res.teilen[p.id].an) delete r.res.teilen[p.id];
   if (r.res) r.res.giftBy = r.res.giftBy.filter(i => i !== p.id);
   if (r.winner === p.id) r.phase = r.res ? 'reveal' : 'lobby';
   if (r.host === p.id) r.host = null;
@@ -127,6 +138,7 @@ const HOST = {
   },
   set: (r, v) => {
     if (v && ['standard', 'spicy'].includes(v.mood)) { r.set.mood = v.mood; return; }
+    if (v && SPIELE.includes(v.spiel)) { r.set.spiel = v.spiel; return; }
     if (r.phase !== 'lobby' || !v) return 'Nur in der Lobby.';
     if (['mix', 'vote', 'guess'].includes(v.mix)) r.set.mix = v.mix;
     if ([15, 30, 60].includes(v.time)) r.set.time = v.time;
@@ -152,8 +164,16 @@ const ANY = {
     if (r.phase !== 'reveal' || !r.res.giftBy.includes(p.id) || r.res.gifts[p.id] || !t || t === p) return 'Geht gerade nicht.';
     r.res.gifts[p.id] = t.id; t.extra++; t.got++;
   },
+  verteil: (r, v, p) => {
+    const t = r.phase === 'reveal' && r.res.teilen && r.res.teilen[p.id]; if (!t || t.an) return 'Geht gerade nicht.';
+    if (r.paused) return 'Gerade ist Pause.';
+    const L = Object.entries(v && typeof v === 'object' ? v : {}).filter(([, n]) => n);
+    if (!L.length || L.some(([id, n]) => id === p.id || !find(r, id) || !Number.isInteger(n) || n < 1) || L.reduce((s, [, n]) => s + n, 0) !== t.n) return 'Verteil erst alle Schlücke.';
+    t.an = Object.fromEntries(L); for (const [id, n] of L) find(r, id).sips += n;
+  },
   extra: (r, v, p) => { if (p.extra) p.extra--; },
   empty: (r, v, p) => {
+    if (r.res && r.res.spiel === 'klassisch') return 'Bei Klassisch gibt es keinen Sieger.';
     if (r.phase !== 'reveal') return 'Das geht direkt nach einer Auflösung.';
     if (r.paused) return 'Gerade ist Pause.';
     if (p.extra && v !== 'alles') return 'Erst den Extra-Drink austrinken.';
@@ -190,9 +210,9 @@ const fail = (status, error) => ({ status, error });
 function enter(b, create) {
   const name = cleanName(b.name); if (!name) return fail(400, 'Gib erst deinen Namen ein.');
   let r;
-  if (create) { if (rooms.size >= MAX_ROOMS) return fail(503, 'Gerade laufen zu viele Runden.'); r = newRoom(); }
+  if (create) { if (rooms.size >= MAX_ROOMS) return fail(503, 'Gerade laufen zu viele Runden.'); r = newRoom(); if (SPIELE.includes(b.spiel)) r.set.spiel = b.spiel; }
   else { r = getRoom(b.code); if (!r) return fail(404, 'Diese Runde gibt es nicht.'); if (r.players.length >= MAX_PLAYERS) return fail(409, 'Die Runde ist voll.'); }
-  const p = addPlayer(r, name, b.drink); push(r); return { status: 200, code: r.code, token: p.token };
+  const p = addPlayer(r, name, b.drink, b.kennt); push(r); return { status: 200, code: r.code, token: p.token };
 }
 function act(b) {
   const r = getRoom(b.code), p = r && r.players.find(x => x.token === b.token);

@@ -8,11 +8,11 @@ setInterval(() => { for (const r of G.rooms.values()) for (const p of r.players)
 
 /* ---------- Webserver ---------- */
 const PUB = path.join(__dirname, 'public'), files = new Map();
-const TYPE = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.woff2': 'font/woff2', '.svg': 'image/svg+xml' };
+const TYPE = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.woff2': 'font/woff2', '.svg': 'image/svg+xml', '.webp': 'image/webp' };
 for (const f of fs.readdirSync(PUB)) if (TYPE[path.extname(f)]) files.set('/' + f, { body: fs.readFileSync(path.join(PUB, f)), type: TYPE[path.extname(f)] });
 const json = (res, code, o) => { res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(o)); };
 function body(req) {
-  return new Promise((ok, no) => { let s = ''; req.on('data', d => { s += d; if (s.length > 4000) { no(new Error('zu groß')); req.destroy(); } }); req.on('end', () => { try { ok(JSON.parse(s || '{}') || {}); } catch (e) { no(e); } }); req.on('error', no); });
+  return new Promise((ok, no) => { let s = ''; req.on('data', d => { s += d; if (s.length > 12000) { no(new Error('zu groß')); req.destroy(); } }); req.on('end', () => { try { ok(JSON.parse(s || '{}') || {}); } catch (e) { no(e); } }); req.on('error', no); });
 }
 
 http.createServer(async (req, res) => {
